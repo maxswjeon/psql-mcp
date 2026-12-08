@@ -18,6 +18,7 @@ from psql_mcp.hardening import validate_readonly, wrap_readonly
     "SELECT '\\n not a meta command' AS s",                 # backslash inside a string
     "SELECT $$literal with a \\ backslash$$ AS s",          # dollar-quoted
     "COPY (SELECT * FROM t) TO STDOUT",                     # pure read COPY
+    f"COPY (SELECT '{'a' * 450}' AS pad FROM t) TO STDOUT",  # >400-char valid COPY
     "WITH c AS (SELECT 1) SELECT * FROM c",
 ])
 def test_allows_read_queries(sql):
@@ -43,6 +44,10 @@ def test_allows_read_queries(sql):
     "SELECT pg_ls_logdir()",
     "COPY t FROM PROGRAM 'curl evil'",
     "COPY (SELECT 1) TO '/tmp/x.csv'",                       # non-STDOUT COPY
+    "COPY (SELECT 1) TO '/tmp/x.csv' /* TO STDOUT */",       # comment smuggling
+    "COPY (SELECT 1) TO '/tmp/x.csv' -- TO STDOUT\n",        # line comment smuggling
+    "COPY (SELECT 1) TO '/tmp/x.csv'; SELECT 'TO STDOUT'",   # cross-statement smuggling
+    "COPY (SELECT 'TO STDOUT') TO '/tmp/x.csv'",             # string-literal smuggling
     "SELECT lo_export(1, '/tmp/x')",
     "SELECT dblink('', 'select 1')",
     "SELECT query_to_xml('select 1', true, true, '')",
@@ -68,3 +73,12 @@ def test_wrap_readonly_envelope():
     assert "BEGIN READ ONLY;" in wrapped
     assert wrapped.rstrip().endswith("ROLLBACK;")
     assert "SELECT 1" in wrapped
+
+
+def test_pyproject_pins_mcp_v1():
+    from pathlib import Path
+    import tomllib
+
+    data = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text())
+    deps = data["project"]["dependencies"]
+    assert any(d.startswith("mcp") and "<2" in d for d in deps), f"Expected mcp<2 bound, got {deps}"

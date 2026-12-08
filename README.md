@@ -201,6 +201,12 @@ the top-level command). That path still leaks nothing: a well-written wrapper on
 returns query rows and never echoes its DSN. The real guarantees are the
 `Read(...)` deny on the script plus the shell-escape filter.
 
+Note on subprocess arguments: both `url_env`/`dsn` mode and `templates/psql-wrapper.sh`
+pass the connection string as a positional argument to `psql`, which is visible in
+process listings (`ps` / `/proc/<pid>/cmdline`) to same-host users where `hidepid` is
+not enabled while a query is running. Use OS-level process isolation or a `PGPASSFILE`
+in your wrapper if local same-host users are untrusted.
+
 ## License
 
 MIT
