@@ -169,6 +169,71 @@ def _reject_meta_commands(sql: str) -> None:
         i += 1
 
 
+def _strip_comments_and_literals(sql: str) -> str:
+    """Return ``sql`` with quoted strings, dollar-quoted strings, and comments
+    replaced by spaces so keyword checks cannot be fooled by comment or literal
+    content."""
+    out: list[str] = []
+    i, n = 0, len(sql)
+    while i < n:
+        c = sql[i]
+        if c == "'" or c == '"':
+            estring = False
+            if c == "'" and i > 0 and sql[i - 1] in "Ee":
+                before = sql[i - 2] if i >= 2 else ""
+                if not (before and (before.isalnum() or before in "_$")):
+                    estring = True
+            i += 1
+            while i < n:
+                ch = sql[i]
+                if estring and ch == "\\":
+                    i += 2
+                    continue
+                if ch == c:
+                    if i + 1 < n and sql[i + 1] == c:
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            out.append(" ")
+            continue
+        if c == "$":
+            prev = sql[i - 1] if i > 0 else ""
+            if not (prev and (prev.isalnum() or prev in "_$")):
+                m = re.match(r"\$([A-Za-z_]\w*)?\$", sql[i:])
+                if m:
+                    tag = m.group(0)
+                    end = sql.find(tag, i + len(tag))
+                    i = n if end == -1 else end + len(tag)
+                    out.append(" ")
+                    continue
+            out.append(c)
+            i += 1
+            continue
+        if c == "-" and i + 1 < n and sql[i + 1] == "-":
+            nl = sql.find("\n", i)
+            cr = sql.find("\r", i)
+            ends = [x for x in (nl, cr) if x != -1]
+            i = n if not ends else min(ends) + 1
+            out.append(" ")
+            continue
+        if c == "/" and i + 1 < n and sql[i + 1] == "*":
+            depth, i = 1, i + 2
+            while i < n and depth:
+                if sql[i] == "/" and i + 1 < n and sql[i + 1] == "*":
+                    depth, i = depth + 1, i + 2
+                elif sql[i] == "*" and i + 1 < n and sql[i + 1] == "/":
+                    depth, i = depth - 1, i + 2
+                else:
+                    i += 1
+            out.append(" ")
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def validate_readonly(sql: str) -> str:
     """Return cleaned SQL, or raise ``ValueError`` describing the rejection."""
     if not sql or not sql.strip():
@@ -180,11 +245,14 @@ def validate_readonly(sql: str) -> str:
     for pat, msg in _FORBIDDEN:
         if pat.search(sql):
             raise ValueError(msg)
-    # COPY is allowed only as `COPY (...) TO STDOUT` (pure read). Anything else
-    # (file path target/source, FROM ingest) is rejected.
-    for m in re.finditer(r"\bCOPY\b", sql, re.I):
-        tail = sql[m.start():m.start() + 400].upper()
-        if "TO STDOUT" not in tail:
+    # COPY is allowed only as `COPY (...) TO STDOUT` (pure read). Check the
+    # comment/literal-stripped statement up to `;` so comments or literals
+    # containing "TO STDOUT" cannot bypass the guard.
+    stripped = _strip_comments_and_literals(sql)
+    for m in re.finditer(r"\bCOPY\b", stripped, re.I):
+        semi = stripped.find(";", m.start())
+        stmt = stripped[m.start():] if semi == -1 else stripped[m.start():semi]
+        if not re.search(r"\bTO\s+STDOUT\b", stmt, re.I):
             raise ValueError("COPY is only allowed as `COPY (...) TO STDOUT`")
     return sql.strip()
 

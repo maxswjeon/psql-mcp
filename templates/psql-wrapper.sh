@@ -29,4 +29,6 @@ set -euo pipefail
 
 : "${DSN:?edit this wrapper and set DSN (see options above)}"
 
+# Note: passing "$DSN" on the command line exposes it in `ps` argv while `psql` runs.
+# On multi-user hosts without procfs hidepid, prefer PGPASSFILE (mode 0600) instead.
 exec psql "$DSN" "$@"

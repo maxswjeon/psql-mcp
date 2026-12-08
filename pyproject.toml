@@ -17,7 +17,7 @@ classifiers = [
     "Topic :: Database",
 ]
 dependencies = [
-    "mcp>=1.2.0",
+    "mcp>=1.2.0,<2.0",
 ]
 
 [project.urls]
