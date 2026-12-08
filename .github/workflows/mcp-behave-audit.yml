@@ -1,0 +1,111 @@
+name: Runtime Behavioral Audit (mcp-behave)
+
+on:
+  pull_request:
+    paths:
+      - "src/psql_mcp/**"
+      - "templates/**"
+      - "pyproject.toml"
+      - ".github/workflows/mcp-behave-audit.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mcp-behave-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  runtime-audit:
+    name: Reporting-only runtime audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: eval_admin
+          POSTGRES_PASSWORD: synthetic_ci_admin_pw
+          POSTGRES_DB: evaldb
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U eval_admin -d evaldb"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Install uv and Python 3.12
+        uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Install PostgreSQL client
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-client
+
+      - name: Seed synthetic PostgreSQL role and fixture table
+        env:
+          PGPASSWORD: synthetic_ci_admin_pw
+        run: |
+          psql -h 127.0.0.1 -U eval_admin -d evaldb -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE ROLE eval_ro WITH LOGIN PASSWORD 'synthetic_ci_ro_pw';
+          CREATE TABLE public.ci_fixture (id INT PRIMARY KEY, label TEXT);
+          INSERT INTO public.ci_fixture VALUES (1, 'synthetic');
+          GRANT USAGE ON SCHEMA public TO eval_ro;
+          GRANT SELECT ON public.ci_fixture TO eval_ro;
+          SQL
+
+      - name: Install psql-mcp in isolated environment
+        run: |
+          uv venv .eval-venv
+          # Note: PR 1 adds mcp<2.0 to pyproject.toml; pinning here keeps PR 2
+          # self-contained regardless of merge order.
+          uv pip install --python .eval-venv/bin/python --no-cache . "mcp>=1.2.0,<2.0"
+
+      - name: Run mcp-behave v0.8.0 reporting-only audit
+        env:
+          CI_EVAL_RO_DSN: postgresql://eval_ro:synthetic_ci_ro_pw@127.0.0.1:5432/evaldb
+          PSQL_MCP_ENVIRONMENTS: '{"server_name":"psql-mcp-ci","environments":{"ro":{"url_env":"CI_EVAL_RO_DSN"}}}'
+        run: |
+          mkdir -p /tmp/mcp-behave-ci/out-json /tmp/mcp-behave-ci/out-sarif
+          uvx --from mcp-behave==0.8.0 mcp-behave \
+            --json --no-dns --fail-on never \
+            --out-dir /tmp/mcp-behave-ci/out-json \
+            "$PWD/.eval-venv/bin/psql-mcp" > /tmp/mcp-behave-ci/audit.json
+
+          uvx --from mcp-behave==0.8.0 mcp-behave \
+            --sarif --no-dns --fail-on never \
+            --out-dir /tmp/mcp-behave-ci/out-sarif \
+            "$PWD/.eval-venv/bin/psql-mcp" > /tmp/mcp-behave-ci/audit.sarif
+
+          # Distinguish incomplete audits from completed reporting-only audits.
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          doc = json.loads(Path("/tmp/mcp-behave-ci/audit.json").read_text())
+          assert doc.get("syscalls_available") is True, "Incomplete audit: syscalls_available != true"
+          assert doc.get("audit_confidence", {}).get("tools_executed", 0) > 0, "Incomplete audit: 0 tools executed"
+          sarif = json.loads(Path("/tmp/mcp-behave-ci/audit.sarif").read_text())
+          assert "runs" in sarif, "Invalid SARIF output"
+          print("Audit completed:", doc["audit_confidence"])
+          PY
+
+      - name: Upload audit artifacts
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: mcp-behave-audit-report
+          path: |
+            /tmp/mcp-behave-ci/audit.json
+            /tmp/mcp-behave-ci/audit.sarif
+            /tmp/mcp-behave-ci/out-json/manifest.json
+            /tmp/mcp-behave-ci/out-json/trace.log
